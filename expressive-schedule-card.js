@@ -29,7 +29,7 @@
  * and asks; unsaved edits also survive the card being rebuilt.
  */
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 const DAY_KEYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const DAY = 1440;
 // Cool to warm: frost blue, teal, green (18°), amber (19.5°), red above 21°.
@@ -96,6 +96,8 @@ const ICON = {
   plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12M12 6v12" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>',
 };
 
+// Secondary text (heading counts, field labels, prompts): 70% of the text colour; the theme grey stays on the axis and notes.
+const SECONDARY = "color-mix(in srgb, var(--primary-text-color) 70%, transparent)";
 const CSS_TEXT = `
   :host { display: block; }
   ha-card { display: flex; flex-direction: column; gap: 32px; position: relative; background: none; border: none; box-shadow: none;
@@ -106,7 +108,7 @@ const CSS_TEXT = `
          gap: 16px; min-width: 0; }
   .blk h3 { margin: -16px 0 0; height: 32px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
             font-size: 16px; font-weight: 600; color: var(--primary-text-color); }
-  .blk h3 span { font-size: 12px; font-weight: 400; color: var(--secondary-text-color); }
+  .blk h3 span { font-size: 12px; font-weight: 400; color: ${SECONDARY}; }
   .week { display: flex; flex-direction: column; gap: 8px; }
   .day { display: flex; gap: 8px; align-items: center; cursor: pointer; outline: none; border-radius: 8px; }
   .day:focus-visible .dl { text-decoration: underline; }
@@ -140,7 +142,7 @@ const CSS_TEXT = `
   @container (max-width: 480px) { .axis .minor { display: none; } }
   .edit { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; justify-content: space-between; padding-bottom: 16px;
           margin-bottom: -8px; border-bottom: 2px solid color-mix(in srgb, var(--primary-text-color) 10%, transparent); }
-  .lbl { display: block; margin-bottom: 8px; font-size: 12px; color: var(--secondary-text-color); }
+  .lbl { display: block; margin-bottom: 8px; font-size: 12px; color: ${SECONDARY}; }
   .stepper { display: flex; align-items: center; gap: 8px; height: 44px; box-sizing: border-box; padding: 4px; border-radius: 24px;
              background: var(--popupBG, var(--secondary-background-color, #28282a)); }
   .stepper output { min-width: 64px; text-align: center; font-size: 14px; font-weight: 600; color: var(--primary-text-color); }
@@ -168,7 +170,7 @@ const CSS_TEXT = `
   .ask .box { max-width: 360px; display: flex; flex-direction: column; gap: 16px; padding: 24px; border-radius: 24px;
               background: var(--popupBG, #28282a); box-shadow: 0 8px 24px rgba(0, 0, 0, .5); }
   .ask b { font-size: 16px; font-weight: 600; }
-  .ask p { margin: 0; font-size: 14px; color: var(--secondary-text-color); }
+  .ask p { margin: 0; font-size: 14px; color: ${SECONDARY}; }
   .ask .row { justify-content: flex-end; }
   .note { padding: 16px; font-size: 14px; color: var(--secondary-text-color); }
   @media (prefers-reduced-motion: reduce) { .tip { animation: none; } }
