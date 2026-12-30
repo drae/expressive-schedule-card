@@ -24,12 +24,17 @@
  * `temperature` attribute is the target for the current block. Gaps in a helper made elsewhere
  * load as frost blocks.
  *
+ * With `entity: sensor.*` and `script: script.*` the schedule is the one held in a Hive receiver
+ * on Zigbee2MQTT instead (see the README for the sensor, script and automation). A day there has
+ * 1 to 6 slots, the last temperature carries over midnight, and 1° is off. Only days that need it
+ * are written, one at a time, and each must come back from the receiver before it counts as saved.
+ *
  * Inside a Bubble pop-up, closing with unsaved changes (the close button, the backdrop or Escape)
  * asks to save or discard first. A close the card can't stop (the back button) reopens the pop-up
  * and asks; unsaved edits also survive the card being rebuilt.
  */
 
-const VERSION = "0.1.1";
+const VERSION = "0.2.0";
 const DAY_KEYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const DAY = 1440;
 // Cool to warm: frost blue, teal, green (18°), amber (19.5°), red above 21°.
@@ -89,6 +94,72 @@ const saveCalls = (days, saved, attr) => {
     groups.get(key).day.push(DAY_KEYS[i]);
   });
   return [...groups.values()];
+};
+
+// ---- Hive receiver ----
+
+const OFF = 1; // the receiver's "off" temperature
+const SLOTS = 6; // slots a day
+// ms: a full read; between reads; a written day, before and after asking for it
+const WAITS = { read: 15000, gap: 30000, confirm: [5000, 10000] };
+const LAST_READ = new Map(); // script -> time of the last read
+
+// The sensor's `week` attribute as sorted slots per day, one per time; null for a day not received yet.
+const readSlots = (week) => DAY_KEYS.map((k) => {
+  const at = new Map();
+  for (const { time, heating_setpoint: t } of Array.isArray(week?.[k]) ? week[k] : []) {
+    if (Number.isInteger(time) && time >= 0 && time < DAY && Number.isFinite(t)) at.set(time, t < 5 ? OFF : t);
+  }
+  return at.size ? [...at].sort((a, b) => a[0] - b[0]) : null;
+});
+
+const merge = (changes) => changes.filter(([, t], i) => !i || t !== changes[i - 1][1]);
+const prev = (d) => (d + 6) % 7;
+
+// Slots to card days: each starts at 00:00 on what the day before ended with.
+const fromSlots = (raw) => raw.map((slots, d) =>
+  merge(slots[0][0] === 0 ? slots : [[0, raw[prev(d)].at(-1)[1]], ...slots]).map((c) => [...c]));
+
+// The slots a day can't do without: 00:00 only counts when it isn't carried over.
+const needed = (days, d) => {
+  const day = merge(days[d]);
+  return day[0][1] === days[prev(d)].at(-1)[1] ? day.slice(1) : day;
+};
+
+// Fill a day to six slots at different times without changing any temperature. Filler goes right after the
+// day's last change, because a temporary change made on the thermostat ends at the next slot.
+const toSlots = (days, d) => {
+  const carry = days[prev(d)].at(-1)[1];
+  let slots = needed(days, d).map((c) => [...c]);
+  if (!slots.length) slots = [[360, carry]];
+  if (slots.length < SLOTS && DAY - slots[0][0] < SLOTS) slots.unshift([0, carry]);
+  const real = [...slots];
+  const fill = (from, to, step, t) => {
+    for (let m = from + step; m < to && slots.length < SLOTS; m += step) if (!slots.some((c) => c[0] === m)) slots.push([m, t]);
+  };
+  const [last, lastT] = real.at(-1);
+  const step = [15, 5, 1].find((st) => Math.ceil((DAY - last) / st) - 1 >= SLOTS - real.length) ?? 1;
+  fill(last, DAY, step, lastT);
+  for (let i = real.length - 2; i >= 0; i--) fill(real[i][0], real[i + 1][0], 1, real[i][1]);
+  return slots.sort((a, b) => a[0] - b[0]);
+};
+
+// The days to write so the receiver ends up with `days`. A day can need writing only because the day before
+// now ends on another temperature.
+const slotWrites = (days, raw) => {
+  const next = [...raw], out = new Map();
+  for (let more = true; more;) {
+    const now = fromSlots(next);
+    more = false;
+    for (let d = 0; d < 7; d++) {
+      if (out.has(d) || same(now[d], merge(days[d]))) continue;
+      next[d] = toSlots(days, d);
+      out.set(d, next[d]);
+      more = true;
+      break;
+    }
+  }
+  return [...out].map(([d, slots]) => ({ d, slots }));
 };
 
 const ICON = {
@@ -183,13 +254,15 @@ class ExpressiveScheduleCard extends HTMLElement {
 
   setConfig(config) {
     if (!config.entity) throw new Error("entity is required");
-    if (!config.entity.startsWith("schedule.")) throw new Error("entity must be a schedule helper");
+    this._rx = config.entity.startsWith("sensor.");
+    if (!this._rx && !config.entity.startsWith("schedule.")) throw new Error("entity must be a schedule helper or a receiver schedule sensor");
+    if (this._rx && !config.script?.startsWith("script.")) throw new Error("script is required with a receiver schedule sensor");
     this._config = { attribute: "temperature", min: 10, max: 25, step: 0.5, frost: 10, time_step: 30, handles: "selected", ...config };
     if (!this.shadowRoot) {
       this.attachShadow({ mode: "open" }).innerHTML = `<style>${CSS_TEXT}</style><ha-card></ha-card>`;
       this._card = this.shadowRoot.querySelector("ha-card");
     }
-    this._days = this._saved = null;
+    this._days = this._saved = this._raw = this._seen = null;
     this._sel = { day: this._today(), i: 0 };
     this._render();
     if (this._hass) this._load();
@@ -199,6 +272,7 @@ class ExpressiveScheduleCard extends HTMLElement {
     const first = !this._hass;
     this._hass = hass;
     if (first) this._load();
+    else if (this._rx && hass.states[this._config.entity] !== this._seen) this._sync();
   }
 
   getCardSize() {
@@ -212,13 +286,15 @@ class ExpressiveScheduleCard extends HTMLElement {
   connectedCallback() {
     this._guards(true);
     this._clock = setInterval(() => this._tick(), 60000);
-    if (this._hass && !this._dirty()) this._load();
+    if (this._hass && (this._rx || !this._dirty())) this._load();
   }
 
   disconnectedCallback() {
     this._guards(false);
     clearInterval(this._clock);
     this._clock = null;
+    clearTimeout(this._readTimer);
+    this._readTimer = null;
     this._ro?.disconnect();
     this._endDrag?.();
   }
@@ -231,6 +307,12 @@ class ExpressiveScheduleCard extends HTMLElement {
 
   async _load() {
     const id = this._config.entity;
+    if (this._rx) {
+      this._sync();
+      // In a closed pop-up there's no need to ask, unless days are missing.
+      if (this.isConnected && (!this._raw || !this._popupHash() || this._open())) this._read();
+      return;
+    }
     if (!this._hass.states[id]) return this._fail(`${id} not found`);
     try {
       const res = await this._hass.callWS({ type: "call_service", domain: "schedule", service: "get_schedule",
@@ -248,6 +330,115 @@ class ExpressiveScheduleCard extends HTMLElement {
     this._render();
   }
 
+  // Take in what the receiver last reported. Days with unsaved edits keep them.
+  _sync() {
+    if (this._drag) return;
+    const id = this._config.entity;
+    const st = this._seen = this._hass.states[id];
+    if (!st) return this._fail(`${id} not found`);
+    const raw = readSlots(st.attributes.week);
+    this._missing = DAY_KEYS.map((_, d) => d).filter((d) => !raw[d]);
+    if (!this._missing.length && !same(raw, this._raw)) {
+      const saved = fromSlots(raw);
+      const base = this._days ? { saved: this._saved, days: this._days } : DRAFTS.get(id);
+      this._raw = raw;
+      this._saved = saved;
+      // While saving, the days being written stay as they are until every one is confirmed.
+      if (!this._saving) {
+        this._days = clone(saved.map((day, d) => (!base || same(base.days[d], base.saved[d]) ? day : base.days[d])));
+        if (!this._dirty()) this._saveError = null;
+        if (!base) this._sel.i = this._slotAt(this._sel.day, this._sel.day === this._today() ? this._nowMin() : 0);
+        this._keep();
+      }
+    }
+    this._error = this._raw ? null : this._waiting();
+    for (const check of [...(this._checks ?? [])]) check();
+    this._render();
+  }
+
+  _waiting() {
+    if (!this._late) return `Reading the schedule from the receiver… ${7 - this._missing.length} of 7 days`;
+    return `The receiver hasn't sent ${this._missing.length === 7 ? "its schedule" : this._missing.map((d) => this._dayName(d)).join(", ")}.
+      <button class="chip" data-act="retry">Try again</button>`;
+  }
+
+  _script(data = {}) {
+    return this._hass.callService("script", this._config.script.split(".")[1], data);
+  }
+
+  async _read(force) {
+    const id = this._config.script;
+    if (!this._raw && !this._readTimer) {
+      this._late = false;
+      this._readTimer = setTimeout(() => {
+        this._readTimer = null;
+        this._late = true;
+        if (!this._raw) this._sync();
+      }, this._waits.read);
+    }
+    if (!force && Date.now() - (LAST_READ.get(id) ?? -Infinity) < this._waits.gap) return;
+    LAST_READ.set(id, Date.now());
+    try {
+      await this._script();
+    } catch (e) {
+      LAST_READ.delete(id);
+      if (!this._raw) this._fail(`Couldn't ask the receiver: ${e?.message ?? e}`);
+    }
+  }
+
+  get _waits() {
+    return ExpressiveScheduleCard.waits;
+  }
+
+  // Resolves true once the receiver reports these slots for the day (repeats aside), false after `ms`.
+  _confirmed(d, slots, ms) {
+    return new Promise((done) => {
+      this._checks ??= new Set();
+      const end = (ok) => {
+        clearTimeout(timer);
+        this._checks.delete(check);
+        done(ok);
+      };
+      const check = () => { if (same(merge(this._raw[d]), merge(slots))) end(true); };
+      const timer = setTimeout(() => end(false), ms);
+      this._checks.add(check);
+      check();
+    });
+  }
+
+  async _saveSlots() {
+    const days = this._days.map(merge);
+    const writes = slotWrites(days, this._raw);
+    this._days = days;
+    this._saveError = null;
+    this._sel.i = Math.min(this._sel.i, days[this._sel.day].length - 1);
+    try {
+      for (const [n, { d, slots }] of writes.entries()) {
+        this._saving = writes.length > 1 ? `Saving… ${n + 1} of ${writes.length}` : "Saving…";
+        this._render();
+        try {
+          await this._script({ day: DAY_KEYS[d], transitions: slots.map(([m, t]) => ({ transitionTime: hhmm(m), heatSetpoint: t })) });
+        } catch (e) {
+          throw new Error(`Couldn't save: ${e?.message ?? e}`);
+        }
+        let ok = await this._confirmed(d, slots, this._waits.confirm[0]);
+        if (!ok) {
+          await this._read(true);
+          ok = await this._confirmed(d, slots, this._waits.confirm[1]);
+        }
+        // Not sent again: a write can still land minutes later, and then shows up by itself.
+        if (!ok) throw new Error(`${this._dayName(d)} was sent, but the receiver hasn't confirmed it`);
+      }
+      this._savedAt = hhmm(this._nowMin());
+    } catch (e) {
+      this._saveError = e?.message ?? String(e);
+    }
+    this._saving = false;
+    this._keep();
+    this._render();
+    return !this._dirty();
+  }
+
   _fail(msg) {
     this._error = msg;
     this._render();
@@ -257,13 +448,19 @@ class ExpressiveScheduleCard extends HTMLElement {
     return !!this._days && !same(this._days, this._saved);
   }
 
-  _changed() {
+  _keep() {
     if (this._dirty()) DRAFTS.set(this._config.entity, { saved: clone(this._saved), days: clone(this._days) });
     else DRAFTS.delete(this._config.entity);
+  }
+
+  _changed() {
+    this._keep();
     this._render();
   }
 
   async _save() {
+    if (this._saving) return false;
+    if (this._rx) return this._saveSlots();
     // Neighbouring blocks at the same temperature (a split left alone) save as one, as the helper reads them back.
     const attr = this._config.attribute;
     const days = this._days.map((d) => toChanges(toBlocks(d, attr), attr, this._floor));
@@ -288,16 +485,38 @@ class ExpressiveScheduleCard extends HTMLElement {
   }
 
   _reset() {
+    this._saveError = null;
     this._days = clone(this._saved);
     this._sel.i = Math.min(this._sel.i, this._days[this._sel.day].length - 1);
     this._changed();
   }
 
   _canSave() {
+    if (this._rx) {
+      const id = this._config.script;
+      return this._hass?.services?.script?.[id.split(".")[1]] ? this._over() : `Saving needs ${id}.`;
+    }
     const s = this._hass?.states[this._config.entity];
     if (!this._hass?.services?.schedule?.set_day) return "Saving needs Spook's schedule.set_day.";
     if (s?.attributes?.editable === false) return "This schedule is set up in YAML, so it can't be changed here.";
     return null;
+  }
+
+  // Names the first day with more changes than the receiver holds.
+  _over() {
+    const days = this._rx && this._days?.map(merge);
+    const d = days ? days.findIndex((_, n) => needed(days, n).length > SLOTS) : -1;
+    return d < 0 ? null : `${this._dayName(d)} has ${needed(days, d).length} changes; the receiver holds ${SLOTS} a day.`;
+  }
+
+  // Changes a day uses up; on a receiver, 00:00 is free while it carries on from the day before.
+  _used(d) {
+    const day = this._days[d];
+    return day.length - (this._rx && day[0][1] === this._days[prev(d)].at(-1)[1] ? 1 : 0);
+  }
+
+  get _max() {
+    return this._rx ? Math.min(this._config.max_changes ?? SLOTS, SLOTS) : this._config.max_changes;
   }
 
   // ---- edits ----
@@ -317,17 +536,23 @@ class ExpressiveScheduleCard extends HTMLElement {
     if (i === 0) return;
     const c = this._days[d], st = this._config.time_step;
     const lo = c[i - 1][0] + st, hi = i + 1 < c.length ? c[i + 1][0] - st : DAY - st;
+    if (lo > hi) return; // changes already closer together than a step stay put
     c[i][0] = clamp(Math.round(m / st) * st, lo, hi);
   }
 
   _setTemp(d, i, t) {
     const { min, max, step } = this._config;
+    // On a receiver, off is the step below min.
+    if (this._rx && t < min) {
+      this._days[d][i][1] = t > this._days[d][i][1] ? min : OFF;
+      return;
+    }
     this._days[d][i][1] = clamp(Math.round(t / step) * step, min, max);
   }
 
   _split(d, i) {
     const c = this._days[d], st = this._config.time_step;
-    if (this._config.max_changes && c.length >= this._config.max_changes) return i;
+    if (this._max && this._used(d) >= this._max) return i;
     const s = c[i][0], e = i + 1 < c.length ? c[i + 1][0] : DAY;
     if (e - s < 2 * st) return i;
     c.splice(i + 1, 0, [Math.round((s + e) / 2 / st) * st, c[i][1]]);
@@ -357,7 +582,7 @@ class ExpressiveScheduleCard extends HTMLElement {
   }
 
   _t(t) {
-    const f = this._config.frost;
+    const f = this._rx ? OFF : this._config.frost;
     if (f !== false && t <= f) return "❄︎";
     return `${Number.isInteger(t) ? t : t.toFixed(1)}°`;
   }
@@ -418,20 +643,21 @@ class ExpressiveScheduleCard extends HTMLElement {
     const ask = this._card.querySelector(".ask");
     if (this._error || !this._days) {
       this._card.innerHTML = `<div class="note">${this._error ?? "Loading schedule…"}</div>`;
+      this._card.querySelector('[data-act="retry"]')?.addEventListener("click", () => { this._read(true); this._sync(); });
       return;
     }
     const d = this._sel.day;
     this._sel.i = clamp(this._sel.i, 0, this._days[d].length - 1);
     const i = this._sel.i, g = this._segs(d)[i], [m, t] = this._days[d][i];
     const all = this._config.handles === "all";
-    const max = this._config.max_changes;
+    const max = this._max, used = this._used(d);
     const temps = [...new Set(this._days.flat().map((c) => c[1]))].sort((a, b) => a - b);
-    const blocked = this._canSave();
+    const blocked = this._canSave(), over = this._over();
     const dirty = this._dirty();
     const stepper = (id, val, lbl) => `<div><span class="lbl">${lbl}</span><div class="stepper">
       <button class="disc" data-step="${id}" data-dir="-1" aria-label="${lbl} down">${ICON.minus}</button><output>${val}</output>
       <button class="disc" data-step="${id}" data-dir="1" aria-label="${lbl} up">${ICON.plus}</button></div></div>`;
-    const msg = this._saving ? "Saving…" : this._saveError ? `Couldn't save: ${this._saveError}` : dirty ? "<b>Unsaved changes</b>"
+    const msg = this._saving ? (this._rx ? this._saving : "Saving…") : dirty && over ? over : this._saveError ? (this._rx ? this._saveError : `Couldn't save: ${this._saveError}`) : dirty ? "<b>Unsaved changes</b>"
       : blocked ?? (this._savedAt ? `Saved at ${this._savedAt}` : "No changes");
     this._nowDay = this._today();
 
@@ -446,7 +672,7 @@ class ExpressiveScheduleCard extends HTMLElement {
         <div class="edit">
           ${i === 0 ? '<div><span class="lbl">From</span><div class="stepper fixed"><output>00:00</output></div></div>' : stepper("time", hhmm(m), "Starts")}
           ${stepper("temp", this._t(t), "Target")}
-          <div class="row"><button class="chip" data-act="split" ${max && this._days[d].length >= max ? "disabled" : ""}>+ Split</button>
+          <div class="row"><button class="chip" data-act="split" ${max && used >= max ? "disabled" : ""}>+ Split</button>
             ${i ? '<button class="chip" data-act="remove">Remove</button>' : ""}</div>
         </div>
         <div class="row"><span class="muted">Copy ${this._dayName(d)} to</span>
@@ -454,11 +680,13 @@ class ExpressiveScheduleCard extends HTMLElement {
           <button class="chip" data-copy="0,1,2,3,4,5,6">Every day</button></div>
       </div>
       <div class="foot muted"><div class="legend">${temps.map((v) => `<span><i style="background:${this._col(v)}"></i>${this._t(v)}</span>`).join("")}</div>
-        ${max ? `<span>${this._dayName(d)} · ${this._days[d].length} of ${max} changes</span>` : ""}</div>
+        ${max ? `<span>${this._dayName(d)} · ${used} of ${max} changes</span>` : ""}</div>
       <div class="acts"><span class="msg muted">${msg}</span>
         <button class="chip" data-act="reset" ${dirty && !this._saving ? "" : "disabled"}>Reset</button>
         <button class="chip save" data-act="save" ${dirty && !blocked && !this._saving ? "" : "disabled"}>Save</button></div>`;
     if (ask) this._card.append(ask);
+    // A receiver takes a second or so per day; edits made meanwhile would be lost.
+    if (this._rx && this._saving) this._card.querySelectorAll(".blk").forEach((b) => { b.inert = true; });
     this._wire();
     this._measure();
   }
@@ -512,6 +740,7 @@ class ExpressiveScheduleCard extends HTMLElement {
         };
         const up = () => {
           this._endDrag();
+          if (this._rx && this._hass.states[this._config.entity] !== this._seen) this._sync();
           this._justDragged = true;
           setTimeout(() => { this._justDragged = false; }, 0);
           this._changed();
@@ -594,7 +823,7 @@ class ExpressiveScheduleCard extends HTMLElement {
         if (location.hash !== h && this._wasOpen && this._dirty()) {
           location.hash = h;
           this._ask();
-        } else if (location.hash === h && !this._wasOpen && !this._dirty()) {
+        } else if (location.hash === h && !this._wasOpen && (this._rx || !this._dirty())) {
           this._load(); // pick up edits made elsewhere each time the pop-up opens
         }
         this._wasOpen = location.hash === h;
@@ -650,6 +879,7 @@ class ExpressiveScheduleCard extends HTMLElement {
 ExpressiveScheduleCard.toChanges = toChanges;
 ExpressiveScheduleCard.toBlocks = toBlocks;
 ExpressiveScheduleCard.saveCalls = saveCalls;
+Object.assign(ExpressiveScheduleCard, { readSlots, fromSlots, toSlots, slotWrites, waits: WAITS });
 
 if (!customElements.get("expressive-schedule-card")) {
   console.info(`%c EXPRESSIVE-SCHEDULE-CARD %c ${VERSION} `, "background:#c97e0b;color:#fff;font-weight:600", "background:#28282a;color:#fff");
@@ -658,7 +888,7 @@ if (!customElements.get("expressive-schedule-card")) {
   window.customCards.push({
     type: "expressive-schedule-card",
     name: "Expressive schedule",
-    description: "Weekly temperature schedule on a schedule helper: day rows, drag handles, save and reset",
+    description: "Weekly temperature schedule on a schedule helper or a Hive receiver: day rows, drag handles, save and reset",
     preview: false,
   });
 }
