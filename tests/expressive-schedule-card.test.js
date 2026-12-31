@@ -195,6 +195,16 @@ const msg = (el) => $(el, ".acts .msg").textContent.trim();
   ok(!$(st, ".set"), "and the block goes when the entity does");
   ok(!$(await mk(), ".set"), "no block without settings");
 
+  // ---- a drag redraws the card; the switches keep their state ----
+  const dr = w.document.createElement("expressive-schedule-card");
+  dr.setConfig({ entity: ID, settings: [{ entity: ID }] });
+  dr.hass = hass();
+  w.document.body.append(dr);
+  await later();
+  dr._drag = { d: 0, i: 1 }; dr._render();
+  ok($(dr, ".sw").getAttribute("aria-checked") === "true", "a switch still shows on during a drag");
+  dr._drag = null; dr.remove();
+
   // ---- day layout ----
   stored = week();
   const one = await mk({ layout: "day", actions: false, max_changes: 6 });

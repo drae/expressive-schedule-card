@@ -44,7 +44,7 @@
  * whether unsaved edits are waiting.
  */
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 const DAY_KEYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const DAY = 1440;
 // Cool to warm: frost blue, teal, green (18°), amber (19.5°), red above 21°.
@@ -378,8 +378,8 @@ class ExpressiveScheduleCard extends HTMLElement {
 
   // Switches change in place, so a tap doesn't redraw the week or lose the focus.
   _updateSettings() {
-    if (!this._card || !this._config.settings || this._drag) return;
-    if (this._settings().map((s) => s.entity).join() !== this._shown) return this._render();
+    if (!this._card || !this._config.settings) return;
+    if (this._settings().map((s) => s.entity).join() !== this._shown) return this._drag ? undefined : this._render();
     this._card.querySelectorAll(".sw").forEach((b) => {
       const state = this._hass.states[b.dataset.setting].state;
       b.setAttribute("aria-checked", state === "on");
