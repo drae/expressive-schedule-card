@@ -175,5 +175,24 @@ const msg = (el) => $(el, ".acts .msg").textContent.trim();
   el4.hass = hass();
   await later();
   ok($(el4, ".note").textContent.includes("not found"), "a missing helper says so");
+  // ---- settings ----
+  spook = true;
+  const S1 = "input_boolean.ready_by";
+  const set = (state) => { const h = hass(); if (state) h.states[S1] = { state, attributes: {} }; h.callService = (...a) => { calls.push(a); return Promise.resolve(); }; return h; };
+  const st = await mk({ settings: [{ entity: S1, name: "Ready <by>", info: "Starts early" }, { entity: "input_boolean.gone", name: "Gone" }] });
+  ok(!$(st, ".set") && $$(st, ".blk").length === 2, "no Settings block while none of its entities exist");
+  st.hass = set("on");
+  ok($(st, "ha-card").firstElementChild.matches(".set") && $$(st, ".sw").length === 1 && $(st, ".sw").getAttribute("aria-checked") === "true" && $(st, ".sw span").textContent === "Ready <by>Starts early", "it comes first, with only the entities that exist");
+  calls = [];
+  const sw = $(st, ".sw");
+  click(sw);
+  ok(calls.length === 1 && JSON.stringify(calls[0]) === JSON.stringify(["homeassistant", "toggle", { entity_id: S1 }]) && msg(st) === "No changes", "a tap toggles it at once, with nothing to save");
+  st.hass = set("off");
+  ok($(st, ".sw") === sw && sw.getAttribute("aria-checked") === "false", "the switch follows the entity without redrawing the week");
+  st.hass = set("unavailable");
+  ok(sw.disabled, "an unavailable one can't be tapped");
+  st.hass = set(null);
+  ok(!$(st, ".set"), "and the block goes when the entity does");
+  ok(!$(await mk(), ".set"), "no block without settings");
   w.close(); // stops the cards' clocks so node can exit
 })().catch((e) => { console.log("FAIL", e); process.exitCode = 1; w.close(); });

@@ -176,6 +176,7 @@ cards:
 | `time_step` | `30` | minutes per step when moving a change |
 | `max_changes` | | limit the changes per day, counting midnight; with a receiver it's never more than 6 |
 | `handles` | `selected` | `selected` shows drag handles on the selected day only; `all` shows them on every day |
+| `settings` | | on/off entities shown in a Settings block at the top, each with `entity` and optional `name` and `info` (grey text under it). A tap switches the entity straight away; Save is only for the week. An entity that doesn't exist gets no row, and without any there's no block |
 | `hash` | | the Bubble pop-up's hash, if the card can't find it by itself |
 
 ## Tests

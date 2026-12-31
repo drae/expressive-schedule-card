@@ -16,6 +16,10 @@
  *   time_step: 30              # minutes
  *   max_changes: 6             # optional limit of changes per day (counting midnight)
  *   handles: selected          # selected | all: which days show drag handles
+ *   settings:                  # optional; on/off entities in a block at the top. They act at once, without Save
+ *     - entity: input_boolean.heating_ready_by   # no such entity, no row
+ *       name: Ready by
+ *       info: Starts early, so it's warm on time   # optional grey text under the name
  *   hash: "#heating-schedule"  # optional; the Bubble pop-up it lives in, found by itself when left out
  *
  * Edits stay in the card until Save; Reset goes back to what the helper holds. Saving uses
@@ -34,7 +38,7 @@
  * and asks; unsaved edits also survive the card being rebuilt.
  */
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const DAY_KEYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const DAY = 1440;
 // Cool to warm: frost blue, teal, green (18°), amber (19.5°), red above 21°.
@@ -168,6 +172,8 @@ const ICON = {
 };
 
 // Secondary text (heading counts, field labels, prompts): 70% of the text colour; the theme grey stays on the axis and notes.
+const ON = "var(--expressive-on, rgb(90, 125, 77))";
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const SECONDARY = "color-mix(in srgb, var(--primary-text-color) 70%, transparent)";
 const CSS_TEXT = `
   :host { display: block; }
@@ -180,6 +186,15 @@ const CSS_TEXT = `
   .blk h3 { margin: -16px 0 0; height: 32px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
             font-size: 16px; font-weight: 600; color: var(--primary-text-color); }
   .blk h3 span { font-size: 12px; font-weight: 400; color: ${SECONDARY}; }
+  .sw { display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; min-height: 40px; padding: 0; border: 0;
+        background: none; color: var(--primary-text-color); font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
+  .sw small { display: block; font-size: 12px; color: ${SECONDARY}; }
+  .sw i { flex: none; position: relative; width: 44px; height: 24px; border-radius: 12px; background: var(--popupBG, var(--secondary-background-color, #28282a)); }
+  .sw i::after { content: ""; position: absolute; top: 4px; left: 4px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: left 150ms; }
+  .sw[aria-checked="true"] i { background: ${ON}; }
+  .sw[aria-checked="true"] i::after { left: 24px; }
+  .sw[disabled] { opacity: .4; cursor: default; }
+  .sw:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; border-radius: 8px; }
   .week { display: flex; flex-direction: column; gap: 8px; }
   .day { display: flex; gap: 8px; align-items: center; cursor: pointer; outline: none; border-radius: 8px; }
   .day:focus-visible .dl { text-decoration: underline; }
@@ -244,7 +259,7 @@ const CSS_TEXT = `
   .ask p { margin: 0; font-size: 14px; color: ${SECONDARY}; }
   .ask .row { justify-content: flex-end; }
   .note { padding: 16px; font-size: 14px; color: var(--secondary-text-color); }
-  @media (prefers-reduced-motion: reduce) { .tip { animation: none; } }
+  @media (prefers-reduced-motion: reduce) { .tip { animation: none; } .sw i::after { transition: none; } }
 `;
 
 class ExpressiveScheduleCard extends HTMLElement {
@@ -271,6 +286,7 @@ class ExpressiveScheduleCard extends HTMLElement {
   set hass(hass) {
     const first = !this._hass;
     this._hass = hass;
+    this._updateSettings();
     if (first) this._load();
     else if (this._rx && hass.states[this._config.entity] !== this._seen) this._sync();
   }
@@ -297,6 +313,39 @@ class ExpressiveScheduleCard extends HTMLElement {
     this._readTimer = null;
     this._ro?.disconnect();
     this._endDrag?.();
+  }
+
+  // ---- settings ----
+
+  // The settings whose entity exists.
+  _settings() {
+    return (this._config.settings ?? []).filter((s) => s?.entity && this._hass?.states[s.entity]);
+  }
+
+  _settingsBlock() {
+    const rows = this._settings();
+    this._shown = rows.map((s) => s.entity).join();
+    if (!rows.length) return "";
+    return `<div class="blk set"><h3>Settings</h3>${rows.map((s) =>
+      `<button class="sw" role="switch" data-setting="${esc(s.entity)}"><span>${esc(s.name ?? this._hass.states[s.entity].attributes.friendly_name ?? s.entity)}${
+        s.info ? `<small>${esc(s.info)}</small>` : ""}</span><i></i></button>`).join("")}</div>`;
+  }
+
+  // Switches change in place, so a tap doesn't redraw the week or lose the focus.
+  _updateSettings() {
+    if (!this._card || !this._config.settings || this._drag) return;
+    if (this._settings().map((s) => s.entity).join() !== this._shown) return this._render();
+    this._card.querySelectorAll(".sw").forEach((b) => {
+      const state = this._hass.states[b.dataset.setting].state;
+      b.setAttribute("aria-checked", state === "on");
+      b.disabled = state !== "on" && state !== "off";
+    });
+  }
+
+  _wireSettings() {
+    this._card.querySelectorAll(".sw").forEach((b) => b.addEventListener("click", () =>
+      this._hass.callService("homeassistant", "toggle", { entity_id: b.dataset.setting })));
+    this._updateSettings();
   }
 
   // ---- data ----
@@ -642,8 +691,9 @@ class ExpressiveScheduleCard extends HTMLElement {
     if (!this._card) return;
     const ask = this._card.querySelector(".ask");
     if (this._error || !this._days) {
-      this._card.innerHTML = `<div class="note">${this._error ?? "Loading schedule…"}</div>`;
+      this._card.innerHTML = `${this._settingsBlock()}<div class="note">${this._error ?? "Loading schedule…"}</div>`;
       this._card.querySelector('[data-act="retry"]')?.addEventListener("click", () => { this._read(true); this._sync(); });
+      this._wireSettings();
       return;
     }
     const d = this._sel.day;
@@ -661,7 +711,7 @@ class ExpressiveScheduleCard extends HTMLElement {
       : blocked ?? (this._savedAt ? `Saved at ${this._savedAt}` : "No changes");
     this._nowDay = this._today();
 
-    this._card.innerHTML = `
+    this._card.innerHTML = `${this._settingsBlock()}
       <div class="blk"><h3>This week<span>tap a block, drag a handle</span></h3>
         <div class="week">${DAY_KEYS.map((_, n) => `<div class="day${n === d ? " sel" : ""}" data-d="${n}" role="button" tabindex="0"
           aria-label="${this._dayName(n)}"><span class="dl">${this._dayName(n)}</span>${this._bar(n, all || n === d)}</div>`).join("")}</div>
@@ -686,8 +736,9 @@ class ExpressiveScheduleCard extends HTMLElement {
         <button class="chip save" data-act="save" ${dirty && !blocked && !this._saving ? "" : "disabled"}>Save</button></div>`;
     if (ask) this._card.append(ask);
     // A receiver takes a second or so per day; edits made meanwhile would be lost.
-    if (this._rx && this._saving) this._card.querySelectorAll(".blk").forEach((b) => { b.inert = true; });
+    if (this._rx && this._saving) this._card.querySelectorAll(".blk:not(.set)").forEach((b) => { b.inert = true; });
     this._wire();
+    this._wireSettings();
     this._measure();
   }
 
