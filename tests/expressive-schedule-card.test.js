@@ -194,5 +194,43 @@ const msg = (el) => $(el, ".acts .msg").textContent.trim();
   st.hass = set(null);
   ok(!$(st, ".set"), "and the block goes when the entity does");
   ok(!$(await mk(), ".set"), "no block without settings");
+
+  // ---- day layout ----
+  stored = week();
+  const one = await mk({ layout: "day", actions: false, max_changes: 6 });
+  let heard = 0;
+  one.addEventListener("schedule-status", () => { heard++; });
+  one._sel = { day: 0, i: 0 }; one._render();
+  ok($$(one, ".days .day").length === 7 && $$(one, ".bar").length === 1 && !$(one, ".acts") && !$(one, ".blk"), "day layout: day buttons, one bar, no Save row with actions: false");
+  ok($(one, '[data-step="time"]').disabled && $(one, '[data-act="remove"]').disabled && $(one, '[data-act="split"]').disabled, "the first block can't move or go; a full day can't split");
+  ok(one.status.text === "" && !one.status.dirty && !one.status.canSave && !Card.hasDraft(ID), "status: nothing to save");
+  click($(one, '.days .day[data-d="5"]'));
+  ok(one._sel.day === 5 && $(one, ".days .sel").dataset.d === "5" && heard === 0, "a day button picks the day; the status hasn't changed");
+  click($$(one, ".big .seg")[1]);
+  ok(one._sel.i === 1 && $(one, ".ed output").textContent === "08:00", "tapping the bar picks the block");
+  click($(one, '[data-step="temp"][data-dir="1"]'));
+  click($(one, '[data-step="temp"][data-dir="1"]'));
+  ok(heard === 1 && one.status.dirty && one.status.canSave && one.status.text === "Unsaved changes" && Card.hasDraft(ID), "an edit is announced once and held as a draft");
+  one.reset();
+  ok(!one.status.dirty && !Card.hasDraft(ID) && heard === 2, "reset() drops it");
+  click($(one, '[data-step="temp"][data-dir="1"]'));
+  calls = [];
+  ok(await one.save() && calls.length === 1 && calls[0][2].day.join() === "saturday" && one.status.text.startsWith("Saved at"), "save() writes the day");
+  calls = [];
+  ok(!(await one.save()) && !calls.length, "save() with nothing to save does nothing");
+  one.remove();
+  one._nowDay = (one._today() + 1) % 7;
+  one._sel = { day: (one._today() + 2) % 7, i: 0 };
+  w.document.body.append(one);
+  await later();
+  ok(one._sel.day === one._today(), "back on screen on another day it starts from today");
+  one.remove();
+  ok($(await mk({ layout: "day" }), '.acts [data-act="save"]'), "day layout keeps its Save row by itself");
+  try { w.document.createElement("expressive-schedule-card").setConfig({ entity: ID, layout: "x" }); ok(false, "should throw"); }
+  catch { ok(true, "rejects an unknown layout"); }
+  const lost = w.document.createElement("expressive-schedule-card");
+  lost.setConfig({ entity: "schedule.gone", layout: "day", settings: [{ entity: ID }] });
+  lost.hass = hass();
+  ok($(lost, ".note").textContent.includes("not found") && $(lost, ".sw"), "day layout: a missing helper says so, settings stay");
   w.close(); // stops the cards' clocks so node can exit
 })().catch((e) => { console.log("FAIL", e); process.exitCode = 1; w.close(); });

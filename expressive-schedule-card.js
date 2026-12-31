@@ -20,6 +20,8 @@
  *     - entity: input_boolean.heating_ready_by   # no such entity, no row
  *       name: Ready by
  *       info: Starts early, so it's warm on time   # optional grey text under the name
+ *   layout: week               # week | day: day shows one day at a time with large controls, for a small wall screen
+ *   actions: true              # false = no status, Reset and Save row; the card around it shows its own
  *   hash: "#heating-schedule"  # optional; the Bubble pop-up it lives in, found by itself when left out
  *
  * Edits stay in the card until Save; Reset goes back to what the helper holds. Saving uses
@@ -36,9 +38,13 @@
  * Inside a Bubble pop-up, closing with unsaved changes (the close button, the backdrop or Escape)
  * asks to save or discard first. A close the card can't stop (the back button) reopens the pop-up
  * and asks; unsaved edits also survive the card being rebuilt.
+ *
+ * For a card that holds this one: `status` is { text, dirty, saving, canSave }, a `schedule-status` event
+ * says it changed, `save()` and `reset()` do what the buttons do, and the class's `hasDraft(entity)` tells
+ * whether unsaved edits are waiting.
  */
 
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 const DAY_KEYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const DAY = 1440;
 // Cool to warm: frost blue, teal, green (18°), amber (19.5°), red above 21°.
@@ -259,6 +265,39 @@ const CSS_TEXT = `
   .ask p { margin: 0; font-size: 14px; color: ${SECONDARY}; }
   .ask .row { justify-content: flex-end; }
   .note { padding: 16px; font-size: 14px; color: var(--secondary-text-color); }
+
+  /* One day at a time, read and touched from further away */
+  ha-card.one { gap: 0; padding: 0; }
+  .one .days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
+  .one .days .day { height: 56px; border-radius: 16px; background: var(--gray100, #353637); flex-direction: column; justify-content: center;
+                    gap: 6px; font-size: 16px; font-weight: 600; color: ${SECONDARY}; }
+  .one .days .day.sel { background: ${ON}; color: #fff; }
+  .one .days .day:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+  .mini { width: calc(100% - 16px); height: 6px; border-radius: 3px; overflow: hidden; display: flex; }
+  .one .big { margin-top: 12px; }
+  .one .bar { --hw: 4px; --gap: 4px; --r: 12px; height: 64px; }
+  .one .seg { font-size: 16px; }
+  .one .hd { width: 48px; margin-left: -24px; }
+  .one .tip { font-size: 16px; }
+  .one .axis { margin: 4px 0 0; height: 18px; line-height: 18px; font-size: 14px; }
+  .one .ed { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto auto; gap: 8px; margin-top: 8px; }
+  .one .stepper { height: 64px; gap: 0; border-radius: 32px; background: var(--gray100, #353637); justify-content: space-between; }
+  .one .stepper output { flex: 1; font-size: 20px; }
+  .one .disc { width: 56px; height: 56px; background: var(--gray000, #3a3b3d); }
+  .one .disc svg { width: 24px; height: 24px; }
+  .one .disc[disabled] { opacity: .4; cursor: default; }
+  .one .chip { height: 48px; padding: 0 16px; border-radius: 24px; font-size: 16px; white-space: nowrap; box-shadow: none; background: var(--gray000, #3a3b3d); }
+  .one .chip.save { background: var(--primary-color); }
+  .one .ed .chip { height: 64px; padding: 0 20px; border-radius: 32px; }
+  .one .bot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-top: 12px; }
+  .one .copy { display: flex; align-items: center; gap: 8px; font-size: 16px; color: ${SECONDARY}; }
+  .one .sw { width: auto; min-height: 48px; gap: 12px; font-size: 16px; font-weight: 600; white-space: nowrap; }
+  .one .sw i { width: 56px; height: 32px; border-radius: 16px; background: var(--gray000, #3a3b3d); }
+  .one .sw i::after { width: 24px; height: 24px; }
+  .one .sw[aria-checked="true"] i { background: ${ON}; }
+  .one .sw[aria-checked="true"] i::after { left: 28px; }
+  .one .acts { margin-top: 12px; padding: 0; }
+  .one .note, .one .acts .msg { font-size: 16px; }
   @media (prefers-reduced-motion: reduce) { .tip { animation: none; } .sw i::after { transition: none; } }
 `;
 
@@ -272,11 +311,13 @@ class ExpressiveScheduleCard extends HTMLElement {
     this._rx = config.entity.startsWith("sensor.");
     if (!this._rx && !config.entity.startsWith("schedule.")) throw new Error("entity must be a schedule helper or a receiver schedule sensor");
     if (this._rx && !config.script?.startsWith("script.")) throw new Error("script is required with a receiver schedule sensor");
-    this._config = { attribute: "temperature", min: 10, max: 25, step: 0.5, frost: 10, time_step: 30, handles: "selected", ...config };
+    if (!["week", "day"].includes(config.layout ?? "week")) throw new Error("layout must be week or day");
+    this._config = { attribute: "temperature", min: 10, max: 25, step: 0.5, frost: 10, time_step: 30, handles: "selected", layout: "week", actions: true, ...config };
     if (!this.shadowRoot) {
       this.attachShadow({ mode: "open" }).innerHTML = `<style>${CSS_TEXT}</style><ha-card></ha-card>`;
       this._card = this.shadowRoot.querySelector("ha-card");
     }
+    this._card.classList.toggle("one", this._config.layout === "day");
     this._days = this._saved = this._raw = this._seen = null;
     this._sel = { day: this._today(), i: 0 };
     this._render();
@@ -301,6 +342,8 @@ class ExpressiveScheduleCard extends HTMLElement {
 
   connectedCallback() {
     this._guards(true);
+    // Back on screen on another day: start from today again.
+    if (this._days && this._nowDay !== this._today() && !this._dirty()) this._sel = { day: this._today(), i: this._slotAt(this._today(), this._nowMin()) };
     this._clock = setInterval(() => this._tick(), 60000);
     if (this._hass && (this._rx || !this._dirty())) this._load();
   }
@@ -326,9 +369,11 @@ class ExpressiveScheduleCard extends HTMLElement {
     const rows = this._settings();
     this._shown = rows.map((s) => s.entity).join();
     if (!rows.length) return "";
-    return `<div class="blk set"><h3>Settings</h3>${rows.map((s) =>
+    const day = this._config.layout === "day";
+    const html = rows.map((s) =>
       `<button class="sw" role="switch" data-setting="${esc(s.entity)}"><span>${esc(s.name ?? this._hass.states[s.entity].attributes.friendly_name ?? s.entity)}${
-        s.info ? `<small>${esc(s.info)}</small>` : ""}</span><i></i></button>`).join("")}</div>`;
+        s.info && !day ? `<small>${esc(s.info)}</small>` : ""}</span><i></i></button>`).join("");
+    return day ? html : `<div class="blk set"><h3>Settings</h3>${html}</div>`;
   }
 
   // Switches change in place, so a tap doesn't redraw the week or lose the focus.
@@ -540,6 +585,35 @@ class ExpressiveScheduleCard extends HTMLElement {
     this._changed();
   }
 
+  // ---- for a card that holds this one ----
+
+  static hasDraft(entity) {
+    return DRAFTS.has(entity);
+  }
+
+  get status() {
+    const dirty = this._dirty(), blocked = this._days ? this._canSave() : null, over = this._over();
+    const text = this._saving ? (this._rx ? this._saving : "Saving…") : dirty && over ? over
+      : this._saveError ? (this._rx ? this._saveError : `Couldn't save: ${this._saveError}`) : dirty ? "Unsaved changes"
+      : blocked ?? (this._savedAt ? `Saved at ${this._savedAt}` : "");
+    return { text, dirty, saving: !!this._saving, canSave: dirty && !blocked && !this._saving };
+  }
+
+  save() {
+    return this.status.canSave ? this._save() : Promise.resolve(false);
+  }
+
+  reset() {
+    if (this._dirty() && !this._saving) this._reset();
+  }
+
+  _announce() {
+    const now = JSON.stringify(this.status);
+    if (now === this._told) return;
+    this._told = now;
+    this.dispatchEvent(new CustomEvent("schedule-status"));
+  }
+
   _canSave() {
     if (this._rx) {
       const id = this._config.script;
@@ -668,8 +742,8 @@ class ExpressiveScheduleCard extends HTMLElement {
       const fill = was.has(`${g.s}-${g.e}-${g.t}`) ? base : `color-mix(in srgb, ${base} 80%, #fff)`;
       const l = g.i ? cut : "0px", r = g.e < DAY ? cut : "0px";
       const cls = `seg${g.i === 0 ? " first" : ""}${g.e === DAY ? " last" : ""}${g.i === sel ? " sel" : ""}`;
-      // The temperature shows when the block has room for it (about 32px).
-      const label = ((g.e - g.s) / DAY) * (this._barW ?? 480) >= 32 ? this._t(g.t) : "";
+      // The temperature shows when the block has room for it.
+      const label = ((g.e - g.s) / DAY) * (this._barW ?? 480) >= (this._config.layout === "day" ? 48 : 32) ? this._t(g.t) : "";
       h += `<div class="${cls}" data-i="${g.i}" style="left:calc(${pct(g.s)} + ${l});width:max(0px, calc(${pct(g.e - g.s)} - ${l} - ${r}));background:${fill}">${label}</div>`;
     }
     if (d === this._today()) h += `<div class="now" style="left:${pct(this._nowMin())}"></div>`;
@@ -689,6 +763,11 @@ class ExpressiveScheduleCard extends HTMLElement {
 
   _render() {
     if (!this._card) return;
+    this._draw();
+    this._announce();
+  }
+
+  _draw() {
     const ask = this._card.querySelector(".ask");
     if (this._error || !this._days) {
       this._card.innerHTML = `${this._settingsBlock()}<div class="note">${this._error ?? "Loading schedule…"}</div>`;
@@ -702,16 +781,17 @@ class ExpressiveScheduleCard extends HTMLElement {
     const all = this._config.handles === "all";
     const max = this._max, used = this._used(d);
     const temps = [...new Set(this._days.flat().map((c) => c[1]))].sort((a, b) => a - b);
-    const blocked = this._canSave(), over = this._over();
-    const dirty = this._dirty();
+    const status = this.status;
     const stepper = (id, val, lbl) => `<div><span class="lbl">${lbl}</span><div class="stepper">
       <button class="disc" data-step="${id}" data-dir="-1" aria-label="${lbl} down">${ICON.minus}</button><output>${val}</output>
       <button class="disc" data-step="${id}" data-dir="1" aria-label="${lbl} up">${ICON.plus}</button></div></div>`;
-    const msg = this._saving ? (this._rx ? this._saving : "Saving…") : dirty && over ? over : this._saveError ? (this._rx ? this._saveError : `Couldn't save: ${this._saveError}`) : dirty ? "<b>Unsaved changes</b>"
-      : blocked ?? (this._savedAt ? `Saved at ${this._savedAt}` : "No changes");
+    const msg = status.text === "Unsaved changes" ? `<b>${status.text}</b>` : status.text || "No changes";
+    const acts = this._config.actions === false ? "" : `<div class="acts"><span class="msg muted">${msg}</span>
+        <button class="chip" data-act="reset" ${status.dirty && !status.saving ? "" : "disabled"}>Reset</button>
+        <button class="chip save" data-act="save" ${status.canSave ? "" : "disabled"}>Save</button></div>`;
     this._nowDay = this._today();
 
-    this._card.innerHTML = `${this._settingsBlock()}
+    this._card.innerHTML = this._config.layout === "day" ? this._oneDay(acts) : `${this._settingsBlock()}
       <div class="blk"><h3>This week<span>tap a block, drag a handle</span></h3>
         <div class="week">${DAY_KEYS.map((_, n) => `<div class="day${n === d ? " sel" : ""}" data-d="${n}" role="button" tabindex="0"
           aria-label="${this._dayName(n)}"><span class="dl">${this._dayName(n)}</span>${this._bar(n, all || n === d)}</div>`).join("")}</div>
@@ -731,15 +811,33 @@ class ExpressiveScheduleCard extends HTMLElement {
       </div>
       <div class="foot muted"><div class="legend">${temps.map((v) => `<span><i style="background:${this._col(v)}"></i>${this._t(v)}</span>`).join("")}</div>
         ${max ? `<span>${this._dayName(d)} · ${used} of ${max} changes</span>` : ""}</div>
-      <div class="acts"><span class="msg muted">${msg}</span>
-        <button class="chip" data-act="reset" ${dirty && !this._saving ? "" : "disabled"}>Reset</button>
-        <button class="chip save" data-act="save" ${dirty && !blocked && !this._saving ? "" : "disabled"}>Save</button></div>`;
+      ${acts}`;
     if (ask) this._card.append(ask);
     // A receiver takes a second or so per day; edits made meanwhile would be lost.
-    if (this._rx && this._saving) this._card.querySelectorAll(".blk:not(.set)").forEach((b) => { b.inert = true; });
+    if (this._rx && this._saving) this._card.querySelectorAll(".blk:not(.set), .days, .big, .ed, .copy").forEach((b) => { b.inert = true; });
     this._wire();
     this._wireSettings();
     this._measure();
+  }
+
+  // The day layout: day buttons, the selected day's bar, its controls.
+  _oneDay(acts) {
+    const { day: d, i } = this._sel, [m, t] = this._days[d][i];
+    const full = this._max && this._used(d) >= this._max;
+    const stepper = (id, val, lbl, off) => `<div class="stepper">
+      <button class="disc" data-step="${id}" data-dir="-1" aria-label="${lbl} down" ${off ? "disabled" : ""}>${ICON.minus}</button><output>${val}</output>
+      <button class="disc" data-step="${id}" data-dir="1" aria-label="${lbl} up" ${off ? "disabled" : ""}>${ICON.plus}</button></div>`;
+    return `<div class="days">${DAY_KEYS.map((_, n) => `<div class="day${n === d ? " sel" : ""}" data-d="${n}" role="button" tabindex="0"
+        aria-pressed="${n === d}">${this._dayName(n)}<span class="mini">${this._segs(n).map((g) =>
+          `<i style="width:${pct(g.e - g.s)};background:${this._col(g.t)}"></i>`).join("")}</span></div>`).join("")}</div>
+      <div class="day sel big" data-d="${d}">${this._bar(d, true)}</div>
+      <div class="axis">${[0, 3, 6, 9, 12, 15, 18, 21, 24].map((hr) =>
+        `<span${hr % 6 ? ' class="minor"' : ""} style="left:${(hr / 24) * 100}%">${pad(hr)}</span>`).join("")}</div>
+      <div class="ed">${stepper("time", hhmm(m), "Starts", !i)}${stepper("temp", this._t(t), "Target")}
+        <button class="chip" data-act="split" ${full ? "disabled" : ""}>Split</button>
+        <button class="chip" data-act="remove" ${i ? "" : "disabled"}>Remove</button></div>
+      <div class="bot"><div class="copy"><span>Copy to</span><button class="chip" data-copy="0,1,2,3,4">Weekdays</button>
+        <button class="chip" data-copy="5,6">Weekend</button><button class="chip" data-copy="0,1,2,3,4,5,6">All</button></div>${this._settingsBlock()}</div>${acts}`;
   }
 
   // Bar width decides which blocks are wide enough for their temperature; re-render when it changes.

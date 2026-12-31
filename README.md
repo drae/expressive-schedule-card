@@ -177,7 +177,17 @@ cards:
 | `max_changes` | | limit the changes per day, counting midnight; with a receiver it's never more than 6 |
 | `handles` | `selected` | `selected` shows drag handles on the selected day only; `all` shows them on every day |
 | `settings` | | on/off entities shown in a Settings block at the top, each with `entity` and optional `name` and `info` (grey text under it). A tap switches the entity straight away; Save is only for the week. An entity that doesn't exist gets no row, and without any there's no block |
+| `layout` | `week` | `week` shows every day with an editor below; `day` shows one day at a time with large controls and no scrolling at about 680 × 290px, for a small wall screen |
+| `actions` | `true` | `false` leaves out the status, **Reset** and **Save** row, for a card that shows its own (as [expressive-kiosk-card](https://github.com/drae/expressive-kiosk-card) does) |
 | `hash` | | the Bubble pop-up's hash, if the card can't find it by itself |
+
+## Inside another card
+
+A card that creates this one can show its own Save and Reset:
+
+- `status` is `{ text, dirty, saving, canSave }`, and a `schedule-status` event fires when it changes.
+- `save()` and `reset()` do what the buttons do.
+- `customElements.get("expressive-schedule-card").hasDraft(entity)` tells whether unsaved edits are waiting.
 
 ## Tests
 
