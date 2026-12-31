@@ -47,7 +47,7 @@
  * whether unsaved edits are waiting.
  */
 
-const VERSION = "0.5.0";
+const VERSION = "0.5.1";
 const DAY_KEYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const DAY = 1440;
 // Cool to warm: frost blue, teal, green (18°), amber (19.5°), red above 21°.
@@ -212,7 +212,7 @@ const CSS_TEXT = `
   .day.sel .dl { color: var(--primary-text-color); }
   .wrap { position: relative; flex: 1; min-width: 0; display: flex; }
   /* Scaled expressive-slider handle: 3px wide, 3px proud, a 3px gap either side; plain splits use the same gap. */
-  .bar { --hw: 3px; --gap: 3px; --r: 8px; --ir: 4px; position: relative; height: 32px; flex: 1; }
+  .bar { --hw: 3px; --gap: 3px; --r: 12px; --ir: 4px; position: relative; height: 40px; flex: 1; }
   .seg { position: absolute; top: 0; bottom: 0; display: flex; align-items: center; justify-content: center; overflow: hidden;
          white-space: nowrap; border-radius: var(--ir); font-size: 12px; font-weight: 600; color: rgba(255, 255, 255, .92); }
   .seg.first { border-top-left-radius: var(--r); border-bottom-left-radius: var(--r); }
