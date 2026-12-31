@@ -5,6 +5,7 @@ A weekly temperature schedule for Home Assistant in the style of [expressive-sli
 - One row per day, Monday first, with a block for each temperature. The colours run cool to warm, and frost shows as a snowflake.
 - Drag the handle between two blocks to move a change. It moves in 30-minute steps and can't pass the next change. While you drag, a bubble shows the time.
 - Tap a block to edit it below: its start time, its target, split it in two or remove it. You can also copy the day to the weekdays, the weekend or every day.
+- On a phone, or anywhere the card has less than 480px of width, the week becomes a row of day buttons and the selected day a list of its changes. Tap a time or a temperature and − and + appear beside it; hold one to keep going. **Split** and **Remove** work on that change.
 - A faint line on today's row marks the time now.
 - Edits stay in the card until you press **Save**, and **Reset** puts the saved schedule back. Changed blocks show lighter until they're saved.
 - In a Bubble Card pop-up, closing with unsaved changes asks whether to save or discard. That covers the close button, the backdrop and Escape. The back button can't be stopped, so the card reopens the pop-up and asks.

@@ -24,6 +24,9 @@
  *   actions: true              # false = no status, Reset and Save row; the card around it shows its own
  *   hash: "#heating-schedule"  # optional; the Bubble pop-up it lives in, found by itself when left out
  *
+ * In less than 480px of width the week becomes day buttons and the selected day a list of its changes,
+ * where tapping a time or a temperature shows the buttons to change it.
+ *
  * Edits stay in the card until Save; Reset goes back to what the helper holds. Saving uses
  * schedule.set_day from Spook, one call per set of days that end up the same. Every day is saved
  * as back-to-back blocks from 00:00 to 24:00, so the helper is on all the time and its
@@ -44,12 +47,13 @@
  * whether unsaved edits are waiting.
  */
 
-const VERSION = "0.4.1";
+const VERSION = "0.5.0";
 const DAY_KEYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const DAY = 1440;
 // Cool to warm: frost blue, teal, green (18°), amber (19.5°), red above 21°.
 const STOPS = [[10, [84, 116, 158]], [17, [62, 128, 150]], [18, [104, 150, 96]], [19, [196, 150, 40]], [19.5, [201, 126, 11]],
   [21, [226, 84, 22]], [25, [255, 69, 0]]];
+const NARROW = 480; // px; below this there is no room for bars and steppers
 const DRAFTS = new Map(); // entity -> { saved, days }: unsaved edits outlive a rebuilt card
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -266,14 +270,31 @@ const CSS_TEXT = `
   .ask .row { justify-content: flex-end; }
   .note { padding: 16px; font-size: 14px; color: var(--secondary-text-color); }
 
+  .days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
+  .days .day { height: 44px; border-radius: 12px; background: var(--gray000, #3a3b3d); flex-direction: column; justify-content: center; gap: 6px;
+               font-size: 13px; font-weight: 600; color: ${SECONDARY}; }
+  .days .day.sel { background: ${ON}; color: #fff; }
+  .days .day:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+  .mini { width: calc(100% - 8px); height: 4px; border-radius: 2px; overflow: hidden; display: flex; }
+  /* Narrow: the day's changes, spaced as the week rows are */
+  .list { width: 100%; display: flex; flex-direction: column; gap: 8px; }
+  .chg { display: grid; grid-template-columns: 8px minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+  .chg > i { border-radius: var(--ir, 4px); }
+  /* Room for both buttons is always kept, so the value stays where it is when they appear. */
+  .cell { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; align-items: center; height: 40px; border-radius: 20px; }
+  .cell.on { background: var(--popupBG, var(--secondary-background-color, #28282a)); }
+  .cell .v { grid-area: 1 / 1 / 2 / 4; height: 40px; padding: 0; border: 0; border-radius: 20px; background: none; color: var(--primary-text-color);
+             font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+  .cell .v[disabled] { opacity: .7; cursor: default; }
+  .cell .v:focus-visible { outline: 2px solid var(--primary-color); outline-offset: -2px; }
+  .cell .disc { grid-area: 1 / 1; z-index: 1; margin: 2px; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: manipulation; }
+  .cell .v ~ .disc { grid-area: 1 / 3; }
+
   /* One day at a time, read and touched from further away */
   ha-card.one { gap: 0; padding: 0; }
-  .one .days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
-  .one .days .day { height: 56px; border-radius: 16px; background: var(--gray100, #353637); flex-direction: column; justify-content: center;
-                    gap: 6px; font-size: 16px; font-weight: 600; color: ${SECONDARY}; }
-  .one .days .day.sel { background: ${ON}; color: #fff; }
-  .one .days .day:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
-  .mini { width: calc(100% - 16px); height: 6px; border-radius: 3px; overflow: hidden; display: flex; }
+  .one .days .day { height: 56px; border-radius: 16px; background: var(--gray100, #353637); font-size: 16px; }
+  .one .days .day.sel { background: ${ON}; }
+  .one .mini { width: calc(100% - 16px); height: 6px; border-radius: 3px; }
   .one .big { margin-top: 12px; }
   .one .bar { --hw: 4px; --gap: 4px; --r: 12px; height: 64px; }
   .one .seg { font-size: 16px; }
@@ -318,7 +339,8 @@ class ExpressiveScheduleCard extends HTMLElement {
       this._card = this.shadowRoot.querySelector("ha-card");
     }
     this._card.classList.toggle("one", this._config.layout === "day");
-    this._days = this._saved = this._raw = this._seen = null;
+    this._days = this._saved = this._raw = this._seen = this._edit = null;
+    this._fit();
     this._sel = { day: this._today(), i: 0 };
     this._render();
     if (this._hass) this._load();
@@ -342,8 +364,13 @@ class ExpressiveScheduleCard extends HTMLElement {
 
   connectedCallback() {
     this._guards(true);
+    if (window.ResizeObserver) {
+      this._wo = new ResizeObserver(() => { if (this._fit()) this._render(); });
+      this._wo.observe(this);
+    }
     // Back on screen on another day: start from today again.
     if (this._days && this._nowDay !== this._today() && !this._dirty()) this._sel = { day: this._today(), i: this._slotAt(this._today(), this._nowMin()) };
+    if (this._fit()) this._render();
     this._clock = setInterval(() => this._tick(), 60000);
     if (this._hass && (this._rx || !this._dirty())) this._load();
   }
@@ -355,7 +382,20 @@ class ExpressiveScheduleCard extends HTMLElement {
     clearTimeout(this._readTimer);
     this._readTimer = null;
     this._ro?.disconnect();
+    this._wo?.disconnect();
     this._endDrag?.();
+    this._endHold?.();
+  }
+
+  // Whether the card is too narrow for the week rows; true when that changed. Hidden (no width) or mid-drag it stays as it was.
+  _fit() {
+    const width = this.getBoundingClientRect().width;
+    if (!width || this._drag) return false;
+    const narrow = this._config?.layout === "week" && width < NARROW;
+    if (narrow === !!this._narrow) return false;
+    this._narrow = narrow;
+    this._edit = null;
+    return true;
   }
 
   // ---- settings ----
@@ -505,6 +545,7 @@ class ExpressiveScheduleCard extends HTMLElement {
     const writes = slotWrites(days, this._raw);
     this._days = days;
     this._saveError = null;
+    this._edit = null;
     this._sel.i = Math.min(this._sel.i, days[this._sel.day].length - 1);
     try {
       for (const [n, { d, slots }] of writes.entries()) {
@@ -560,6 +601,7 @@ class ExpressiveScheduleCard extends HTMLElement {
     const days = this._days.map((d) => toChanges(toBlocks(d, attr), attr, this._floor));
     const calls = saveCalls(days, this._saved, attr);
     this._saving = true;
+    this._edit = null;
     this._render();
     try {
       for (const c of calls) {
@@ -579,6 +621,7 @@ class ExpressiveScheduleCard extends HTMLElement {
   }
 
   _reset() {
+    this._edit = null;
     this._saveError = null;
     this._days = clone(this._saved);
     this._sel.i = Math.min(this._sel.i, this._days[this._sel.day].length - 1);
@@ -732,14 +775,19 @@ class ExpressiveScheduleCard extends HTMLElement {
 
   // ---- render ----
 
-  _bar(d, handles) {
+  // A block's colour; one that isn't saved yet is lighter.
+  _fills(d) {
     const was = new Set(this._segs(d, this._saved).map((g) => `${g.s}-${g.e}-${g.t}`));
+    return (g) => (was.has(`${g.s}-${g.e}-${g.t}`) ? this._col(g.t) : `color-mix(in srgb, ${this._col(g.t)} 80%, #fff)`);
+  }
+
+  _bar(d, handles) {
+    const fillOf = this._fills(d);
     const cut = handles ? "(var(--hw) / 2 + var(--gap))" : "(var(--gap) / 2)";
     const sel = d === this._sel.day ? this._sel.i : -1;
     let h = '<div class="wrap"><div class="bar">';
     for (const g of this._segs(d)) {
-      const base = this._col(g.t);
-      const fill = was.has(`${g.s}-${g.e}-${g.t}`) ? base : `color-mix(in srgb, ${base} 80%, #fff)`;
+      const fill = fillOf(g);
       const l = g.i ? cut : "0px", r = g.e < DAY ? cut : "0px";
       const cls = `seg${g.i === 0 ? " first" : ""}${g.e === DAY ? " last" : ""}${g.i === sel ? " sel" : ""}`;
       // The temperature shows when the block has room for it.
@@ -777,6 +825,8 @@ class ExpressiveScheduleCard extends HTMLElement {
     }
     const d = this._sel.day;
     this._sel.i = clamp(this._sel.i, 0, this._days[d].length - 1);
+    const narrow = this._narrow, open = narrow ? this._edit : null; // the value showing its buttons: { i, f }
+    if (open) this._sel.i = open.i = clamp(open.i, 0, this._days[d].length - 1);
     const i = this._sel.i, g = this._segs(d)[i], [m, t] = this._days[d][i];
     const all = this._config.handles === "all";
     const max = this._max, used = this._used(d);
@@ -792,18 +842,18 @@ class ExpressiveScheduleCard extends HTMLElement {
     this._nowDay = this._today();
 
     this._card.innerHTML = this._config.layout === "day" ? this._oneDay(acts) : `${this._settingsBlock()}
-      <div class="blk"><h3>This week<span>tap a block, drag a handle</span></h3>
-        <div class="week">${DAY_KEYS.map((_, n) => `<div class="day${n === d ? " sel" : ""}" data-d="${n}" role="button" tabindex="0"
+      <div class="blk"><h3>This week<span>${narrow ? "tap a day" : "tap a block, drag a handle"}</span></h3>
+        ${narrow ? this._dayButtons() : `<div class="week">${DAY_KEYS.map((_, n) => `<div class="day${n === d ? " sel" : ""}" data-d="${n}" role="button" tabindex="0"
           aria-label="${this._dayName(n)}"><span class="dl">${this._dayName(n)}</span>${this._bar(n, all || n === d)}</div>`).join("")}</div>
         <div class="axis">${[0, 3, 6, 9, 12, 15, 18, 21, 24].map((hr) =>
-          `<span${hr % 6 ? ' class="minor"' : ""} style="left:${(hr / 24) * 100}%">${pad(hr)}</span>`).join("")}</div>
+          `<span${hr % 6 ? ' class="minor"' : ""} style="left:${(hr / 24) * 100}%">${pad(hr)}</span>`).join("")}</div>`}
       </div>
-      <div class="blk"><h3>${this._dayName(d)} · ${hhmm(g.s)}–${g.e === DAY ? "24:00" : hhmm(g.e)}</h3>
+      <div class="blk"><h3>${this._dayName(d)}${narrow && !open ? "" : ` · ${hhmm(g.s)}–${g.e === DAY ? "24:00" : hhmm(g.e)}`}</h3>
         <div class="edit">
-          ${i === 0 ? '<div><span class="lbl">From</span><div class="stepper fixed"><output>00:00</output></div></div>' : stepper("time", hhmm(m), "Starts")}
-          ${stepper("temp", this._t(t), "Target")}
-          <div class="row"><button class="chip" data-act="split" ${max && used >= max ? "disabled" : ""}>+ Split</button>
-            ${i ? '<button class="chip" data-act="remove">Remove</button>' : ""}</div>
+          ${narrow ? this._list(d, open) : `${i === 0 ? '<div><span class="lbl">From</span><div class="stepper fixed"><output>00:00</output></div></div>' : stepper("time", hhmm(m), "Starts")}
+          ${stepper("temp", this._t(t), "Target")}`}
+          <div class="row"><button class="chip" data-act="split" ${(max && used >= max) || (narrow && !open) ? "disabled" : ""}>+ Split</button>
+            ${i || narrow ? `<button class="chip" data-act="remove" ${!i || (narrow && !open) ? "disabled" : ""}>Remove</button>` : ""}</div>
         </div>
         <div class="row"><span class="muted">Copy ${this._dayName(d)} to</span>
           <button class="chip" data-copy="0,1,2,3,4">Weekdays</button><button class="chip" data-copy="5,6">Weekend</button>
@@ -820,6 +870,26 @@ class ExpressiveScheduleCard extends HTMLElement {
     this._measure();
   }
 
+  _dayButtons() {
+    const d = this._sel.day;
+    return `<div class="days">${DAY_KEYS.map((_, n) => `<div class="day${n === d ? " sel" : ""}" data-d="${n}" role="button" tabindex="0"
+        aria-pressed="${n === d}">${this._dayName(n)}<span class="mini">${this._segs(n).map((g) =>
+          `<i style="width:${pct(g.e - g.s)};background:${this._col(g.t)}"></i>`).join("")}</span></div>`).join("")}</div>`;
+  }
+
+  // The narrow layout's changes: a time and a temperature each, with buttons on the open one.
+  _list(d, open) {
+    const fillOf = this._fills(d);
+    const cell = (g, f, text, less, more) => {
+      const on = open?.i === g.i && open.f === f;
+      const step = (k, lbl) => (on ? `<button class="disc" data-step="${f}" data-dir="${k}" aria-label="${lbl}">${k < 0 ? ICON.minus : ICON.plus}</button>` : "");
+      return `<div class="cell${on ? " on" : ""}">${step(-1, less)}<button class="v" data-open="${g.i}" data-f="${f}" aria-expanded="${on}"
+        ${f === "time" && !g.i ? "disabled" : ""}>${text}</button>${step(1, more)}</div>`;
+    };
+    return `<div class="list">${this._segs(d).map((g) => `<div class="chg"><i style="background:${fillOf(g)}"></i>${
+      cell(g, "time", hhmm(g.s), "Earlier", "Later")}${cell(g, "temp", this._t(g.t), "Cooler", "Warmer")}</div>`).join("")}</div>`;
+  }
+
   // The day layout: day buttons, the selected day's bar, its controls.
   _oneDay(acts) {
     const { day: d, i } = this._sel, [m, t] = this._days[d][i];
@@ -827,9 +897,7 @@ class ExpressiveScheduleCard extends HTMLElement {
     const stepper = (id, val, lbl, off) => `<div class="stepper">
       <button class="disc" data-step="${id}" data-dir="-1" aria-label="${lbl} down" ${off ? "disabled" : ""}>${ICON.minus}</button><output>${val}</output>
       <button class="disc" data-step="${id}" data-dir="1" aria-label="${lbl} up" ${off ? "disabled" : ""}>${ICON.plus}</button></div>`;
-    return `<div class="days">${DAY_KEYS.map((_, n) => `<div class="day${n === d ? " sel" : ""}" data-d="${n}" role="button" tabindex="0"
-        aria-pressed="${n === d}">${this._dayName(n)}<span class="mini">${this._segs(n).map((g) =>
-          `<i style="width:${pct(g.e - g.s)};background:${this._col(g.t)}"></i>`).join("")}</span></div>`).join("")}</div>
+    return `${this._dayButtons()}
       <div class="day sel big" data-d="${d}">${this._bar(d, true)}</div>
       <div class="axis">${[0, 3, 6, 9, 12, 15, 18, 21, 24].map((hr) =>
         `<span${hr % 6 ? ' class="minor"' : ""} style="left:${(hr / 24) * 100}%">${pad(hr)}</span>`).join("")}</div>
@@ -861,6 +929,7 @@ class ExpressiveScheduleCard extends HTMLElement {
     $$(".day").forEach((row) => {
       row.addEventListener("click", (e) => {
         if (this._justDragged || e.target.closest(".hd")) return;
+        this._edit = null;
         const seg = e.target.closest(".seg");
         const nd = Number(row.dataset.d);
         this._sel = { day: nd, i: seg ? Number(seg.dataset.i) : nd === this._sel.day ? this._sel.i : 0 };
@@ -869,6 +938,7 @@ class ExpressiveScheduleCard extends HTMLElement {
       row.addEventListener("keydown", (e) => {
         if (e.target !== row || (e.key !== "Enter" && e.key !== " ")) return;
         e.preventDefault();
+        this._edit = null;
         this._sel = { day: Number(row.dataset.d), i: 0 };
         this._render();
         this._card.querySelector(`.day[data-d="${row.dataset.d}"]`)?.focus();
@@ -889,6 +959,7 @@ class ExpressiveScheduleCard extends HTMLElement {
         };
         const up = () => {
           this._endDrag();
+          this._fit();
           if (this._rx && this._hass.states[this._config.entity] !== this._seen) this._sync();
           this._justDragged = true;
           setTimeout(() => { this._justDragged = false; }, 0);
@@ -914,19 +985,57 @@ class ExpressiveScheduleCard extends HTMLElement {
         this._card.querySelector(`.hd[data-d="${hd}"][data-i="${hi}"]`)?.focus();
       });
     });
-    $$("[data-step]").forEach((b) => b.addEventListener("click", () => {
-      const k = Number(b.dataset.dir), i = this._sel.i;
-      if (b.dataset.step === "time") this._setTime(d, i, this._days[d][i][0] + k * this._config.time_step);
+    const nudge = (id, k) => {
+      const i = this._sel.i;
+      if (id === "time") this._setTime(d, i, this._days[d][i][0] + k * this._config.time_step);
       else this._setTemp(d, i, this._days[d][i][1] + k * this._config.step);
       this._changed();
+    };
+    // A click from the keyboard keeps the focus on the button's replacement.
+    const refocus = (e, sel) => { if (e.detail === 0) this._card.querySelector(sel)?.focus(); };
+    $$("[data-step]").forEach((b) => b.addEventListener("click", (e) => {
+      nudge(b.dataset.step, Number(b.dataset.dir));
+      refocus(e, `[data-step="${b.dataset.step}"][data-dir="${b.dataset.dir}"]`);
     }));
+    $$("[data-open]").forEach((b) => b.addEventListener("click", (e) => {
+      const i = Number(b.dataset.open), f = b.dataset.f;
+      this._edit = this._edit?.i === i && this._edit.f === f ? null : { i, f };
+      this._sel.i = i;
+      this._render();
+      refocus(e, `[data-open="${i}"][data-f="${f}"]`);
+    }));
+    // In the list, holding a button repeats it.
+    $$(".cell [data-step]").forEach((b) => {
+      b.addEventListener("contextmenu", (e) => e.preventDefault());
+      b.addEventListener("pointerdown", () => {
+        this._endHold?.();
+        let every;
+        const wait = setTimeout(() => {
+          every = setInterval(() => (this._edit && !this._saving ? nudge(b.dataset.step, Number(b.dataset.dir)) : this._endHold?.()), 150);
+        }, 450);
+        // Each repeat replaces the button; touch events still go to the one first pressed.
+        const ends = [[window, "pointerup"], [window, "pointercancel"], [b, "pointerup"], [b, "pointercancel"], [b, "touchend"], [b, "touchcancel"]];
+        const end = this._endHold = () => {
+          clearTimeout(wait);
+          clearInterval(every);
+          ends.forEach(([on, t]) => on.removeEventListener(t, end));
+          this._endHold = null;
+        };
+        ends.forEach(([on, t]) => on.addEventListener(t, end));
+      });
+    });
     $$("[data-copy]").forEach((b) => b.addEventListener("click", () => {
       this._copy(d, b.dataset.copy.split(",").map(Number));
       this._changed();
     }));
     const act = (name, fn) => this._card.querySelector(`[data-act="${name}"]`)?.addEventListener("click", fn);
-    act("split", () => { this._sel.i = this._split(d, this._sel.i); this._changed(); });
-    act("remove", () => { this._sel.i = this._remove(d, this._sel.i); this._changed(); });
+    act("split", () => {
+      const i = this._split(d, this._sel.i);
+      if (this._narrow && i !== this._sel.i) this._edit = { i, f: "time" };
+      this._sel.i = i;
+      this._changed();
+    });
+    act("remove", () => { this._edit = null; this._sel.i = this._remove(d, this._sel.i); this._changed(); });
     act("reset", () => this._reset());
     act("save", () => this._save());
   }
